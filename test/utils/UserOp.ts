@@ -1,14 +1,4 @@
 import { PackedUserOperation, UserOperation } from "./UserOperation.js";
-// import {
-//   arrayify,
-//   defaultAbiCoder,
-//   hexConcat,
-//   hexDataLength,
-//   hexDataSlice,
-//   hexlify,
-//   hexZeroPad,
-//   keccak256,
-// } from "viem";
 import {
   zeroAddress,
   keccak256,
@@ -19,8 +9,11 @@ import {
   hexToNumber,
   concat,
   padHex,
+  hexToBytes,
+  serializeSignature,
 } from "viem";
-import type { Hex } from "viem";
+import type { Hex, Address, Account } from "viem";
+import { sign } from "viem/accounts";
 import {
   PAYMASTER_SIG_MAGIC,
   PACKED_USEROP_TYPEHASH,
@@ -29,10 +22,13 @@ import {
   keccakPaymasterAndData,
   packAccountGasLimits,
   packPaymasterData,
+  getDomainSeparator,
+  updateUserOpForEip7702Hash,
 } from "./UserOpUtil.js";
 
 export const EMPTY_HEX: Hex = "0x";
 export const INITCODE_EIP7702_MARKER: Hex = "0x7702";
+const EIP712 = "0x1901"; // EIP-712 固定魔术前缀，区分结构化数据与普通消息
 
 export function fillUserOpDefaults(
   op: Partial<UserOperation>,
@@ -57,10 +53,7 @@ export function fillUserOpDefaults(
   encodeUserOp 本身不做哈希，只负责编码；调用方再对其结果 keccak256 得到 structHash。
   这与 ERC-4337 规范中 getUserOpHash() 的链上实现严格对应。
 */
-export function encodeUserOp(
-  userOp: UserOperation,
-  forSignature = true,
-): string {
+export function encodeUserOp(userOp: UserOperation, forSignature = true): Hex {
   const packedUserOp = packUserOp(userOp);
   // forSignature = true（默认，用于签名）
   if (forSignature) {
@@ -210,5 +203,71 @@ export function packUserOp(
     gasFees,
     paymasterAndData,
     signature: userOp.signature,
+  };
+}
+
+/*
+  计算一个 UserOperation 的唯一哈希值，用于账户所有者签名。
+  链上 EntryPoint 合约会用相同算法重新计算该哈希，来验证签名的合法性。
+*/
+export function getUserOpHash(
+  op: UserOperation,
+  entryPoint: Address,
+  chainId: bigint,
+) {
+  // 调用 encodeUserOp 将 UserOperation 按 EIP-712 结构体格式编码：
+  const packed = encodeUserOp(op, true);
+  //按 EIP-712 格式拼接最终哈希
+  return keccak256(
+    concat([
+      EIP712, // EIP-712 固定魔术前缀，区分结构化数据与普通消息
+      getDomainSeparator(entryPoint, chainId), // 	绑定到特定 chainId + entryPoint 地址，防止跨链/跨合约重放
+      keccak256(packed), // UserOp 结构体本身的哈希（structHash）
+    ]),
+  );
+}
+
+export function getUserOpHashWithEip7702(
+  op: UserOperation,
+  entryPoint: Address,
+  chainId: bigint,
+  delegate: Address,
+): Hex {
+  const op1 = updateUserOpForEip7702Hash(op, delegate);
+  return getUserOpHash(op1, entryPoint, chainId);
+}
+
+export async function signUserOp(
+  op: UserOperation,
+  privateKey: Hex,
+  entryPoint: Address,
+  chainId: bigint,
+  eip7702delegate?: Address,
+): Promise<UserOperation> {
+  let message: Hex;
+  if (op.isEip7702 ?? false) {
+    if (eip7702delegate == null) {
+      throw new Error("Must have eip7702delegate to sign");
+    }
+    message = getUserOpHashWithEip7702(
+      op,
+      entryPoint,
+      chainId,
+      eip7702delegate,
+    );
+  } else {
+    message = getUserOpHash(op, entryPoint, chainId);
+  }
+
+  const sig = await sign({
+    hash: message,
+    privateKey,
+  });
+  // that's equivalent of:  await signer.signTypedData(domain, types, packUserOp(op));
+  // (but without "async")
+  const signedMessage1 = serializeSignature(sig);
+  return {
+    ...op,
+    signature: signedMessage1,
   };
 }

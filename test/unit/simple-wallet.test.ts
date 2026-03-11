@@ -1,6 +1,15 @@
-import { describe, beforeEach, it } from "node:test";
+import { describe, beforeEach, it, before } from "node:test";
 import assert from "node:assert/strict";
-import { getAddress, encodeFunctionData, parseAbiItem } from "viem";
+import {
+  getAddress,
+  encodeFunctionData,
+  parseAbiItem,
+  Address,
+  Hex,
+  parseEther,
+  zeroHash,
+  zeroAddress,
+} from "viem";
 import { connectionPromise } from "../utils/networkConnection.js";
 import { setupFixtures } from "../fixtures/setup.fixture.js";
 import {
@@ -14,7 +23,11 @@ import {
   encodeUserOp,
   packUserOp,
   EMPTY_HEX,
+  signUserOp,
+  getUserOpHash,
 } from "../utils/UserOp.js";
+import { UserOperation } from "../utils/UserOperation.js";
+import { simulateContract } from "viem/actions";
 
 describe("SimpleAccount", function () {
   let shared: Awaited<ReturnType<typeof setupFixtures>>;
@@ -145,5 +158,89 @@ describe("SimpleAccount", function () {
     });
   });
 
-  describe("#validateUserOp", () => {});
+  describe("#validateUserOp", () => {
+    let entryPointEoa: Address;
+    let userOp: UserOperation;
+    let userOpHash: Hex;
+    let preBalance: bigint;
+    let expectedPay: bigint;
+    let account: any;
+
+    const actualGasPrice = 1000_000_000n;
+
+    beforeEach(async () => {
+      entryPointEoa = shared.thirdAccount.account.address;
+      const eoaWalletClient = await shared.viem.getWalletClient(entryPointEoa);
+
+      account = await shared.viem.getContractAt(
+        "SimpleAccount", // 用 SimpleAccount 的 ABI（而不是 Proxy 的）
+        shared.simpleAccountProxy.address, // 绑定到 proxy 的地址
+        { client: { wallet: eoaWalletClient } }, // epAsSigner = thirdAccount（模拟 EntryPoint）
+      );
+
+      // 先给账户转点钱，确保有余额
+      await shared.firstAccount.sendTransaction({
+        to: account.address,
+        value: parseEther("0.2"),
+      });
+
+      const callGasLimit = 200_000n;
+      const verificationGasLimit = 100_000n;
+      const maxFeePerGas = 3_000_000_000n;
+      const chainId = await shared.publicClient.getChainId();
+
+      // 构造一个携带签名的 UserOperation， 其他字段不变
+      userOp = await signUserOp(
+        fillUserOpDefaults({
+          sender: account.address,
+          callGasLimit,
+          verificationGasLimit,
+          maxFeePerGas,
+        }),
+        accountOwner.privateKey,
+        entryPointEoa,
+        BigInt(chainId),
+      );
+
+      // 计算 UserOperation 的哈希（与链上 EntryPoint 计算方法一致）
+      userOpHash = getUserOpHash(userOp, entryPointEoa, BigInt(chainId));
+
+      /*
+        expectedPay 是模拟 EntryPoint 向账户收取的 预付 gas 费用（prefund），
+        即 validateUserOp 的第三个参数 missingAccountFunds。
+      */
+      expectedPay = actualGasPrice * (callGasLimit + verificationGasLimit);
+      // 获取操作前的账户余额
+      preBalance = await shared.publicClient.getBalance({
+        address: account.address,
+      });
+
+      const packedOp = packUserOp(userOp);
+
+      const ret = await account.write.validateUserOp([
+        packedOp,
+        userOpHash,
+        expectedPay,
+      ]);
+    });
+
+    // validateUserOp 执行后，账户确实向 EntryPoint 支付了预付 gas 费用（prefund）
+    it("should pay", async () => {
+      const postBalance = await shared.publicClient.getBalance({
+        address: account.address,
+      });
+      // 这个断言是精确的， 因为这是主动转账，不是实际消耗
+      // preBalance（调用前余额）- postBalance（调用后余额）= expectedPay（应付金额）
+      assert.equal(preBalance - postBalance, expectedPay);
+    });
+
+    it("should return NO_SIG_VALIDATION on wrong signature", async () => {
+      const packedOp = packUserOp(userOp);
+      const { result } = await account.simulate.validateUserOp(
+        [{ ...packedOp, nonce: 1n }, zeroHash, 0n],
+        { account: entryPointEoa }, // ← 模拟 msg.sender = entryPointEoa
+      );
+      assert.equal(result, 1n);
+    });
+  });
 });

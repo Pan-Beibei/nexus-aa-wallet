@@ -3,6 +3,9 @@ import { SimpleAccountFactoryModule } from "../../ignition/modules/SimpleAccount
 import { MockEntryPointModule } from "../../ignition/modules/MockEntryPoint.js";
 import { TestUtilModule } from "../../ignition/modules/TestUtil.js";
 import { TestCounterModule } from "../../ignition/modules/TestCounter.js";
+import { SimpleAccountModule } from "../../ignition/modules/SimpleAccount.js";
+import { SimpleAccountProxyModule } from "../../ignition/modules/SimpleAccountProxy.js";
+import { encodeFunctionData } from "viem";
 
 export async function setupFixtures() {
   const { viem, ignition } = await connectionPromise;
@@ -32,6 +35,32 @@ export async function setupFixtures() {
 
   const { testCounter } = await ignition.deploy(TestCounterModule);
 
+  const { simpleAccount } = await ignition.deploy(SimpleAccountModule, {
+    parameters: {
+      SimpleAccountModule: {
+        entryPointAddr: thirdAccount.account.address, // 这里我们用第三个账户地址来模拟 EntryPoint 的调用权限
+      },
+    },
+  });
+
+  const initCalldata = encodeFunctionData({
+    abi: simpleAccount.abi,
+    functionName: "initialize",
+    args: [firstAccount.account.address],
+  });
+
+  const { simpleAccountProxy } = await ignition.deploy(
+    SimpleAccountProxyModule,
+    {
+      parameters: {
+        SimpleAccountProxyModule: {
+          implementation: simpleAccount.address, // 这里我们用第三个账户地址来模拟 EntryPoint 的调用权限
+          calldata: initCalldata, // 使用初始化数据
+        },
+      },
+    },
+  );
+
   return {
     viem,
     publicClient,
@@ -39,8 +68,10 @@ export async function setupFixtures() {
     simpleAccountFactory,
     testUtil,
     testCounter,
+    simpleAccount,
     firstAccount,
     secondAccount,
     thirdAccount,
+    simpleAccountProxy,
   };
 }

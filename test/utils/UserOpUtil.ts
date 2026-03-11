@@ -8,8 +8,13 @@ import {
   concat,
   toHex,
   padHex,
+  parseAbiParameters,
+  encodeAbiParameters,
 } from "viem";
 import type { Hex, Address } from "viem";
+
+const DOMAIN_NAME = "ERC4337";
+const DOMAIN_VERSION = "1";
 
 /*
   是一个 8 字节哨兵标记，用来在 paymasterAndData 的末尾标识"这段数据后面附带了 paymaster 自己的签名"。
@@ -172,4 +177,62 @@ export function encodePaymasterSignature(
     padHex(toHex(size(pmSig)), { size: 2 }), // 2 字节大端序签名长度
     PAYMASTER_SIG_MAGIC, // 8 字节哨兵标记
   ]);
+}
+
+/*
+  生成符合 EIP-712 规范的 Domain Separator，
+  用于构造 UserOperation 的签名哈希，防止跨链、跨合约的签名重放攻击。
+*/
+export function getDomainSeparator(entryPoint: Address, chainId: bigint): Hex {
+  const domainData = getErc4337TypedDataDomain(entryPoint, chainId);
+
+  const domainTypeHash = keccak256(
+    Buffer.from(
+      "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)",
+    ),
+  );
+
+  return keccak256(
+    encodeAbiParameters(
+      parseAbiParameters([
+        "bytes32",
+        "bytes32",
+        "bytes32",
+        "uint256",
+        "address",
+      ]),
+      [
+        domainTypeHash,
+        keccak256(Buffer.from(domainData.name!)),
+        keccak256(Buffer.from(domainData.version!)),
+        domainData.chainId,
+        domainData.verifyingContract,
+      ],
+    ),
+  );
+}
+
+export function getErc4337TypedDataDomain(
+  entryPoint: Address,
+  chainId: bigint,
+) {
+  return {
+    name: DOMAIN_NAME,
+    version: DOMAIN_VERSION,
+    chainId: chainId,
+    verifyingContract: entryPoint,
+  };
+}
+
+export function updateUserOpForEip7702Hash(
+  op: UserOperation,
+  delegate: Address,
+): UserOperation {
+  if (!(op.isEip7702 ?? false)) {
+    throw new Error("initCode should start with INITCODE_EIP7702_MARKER");
+  }
+  return {
+    ...op,
+    factory: delegate,
+  };
 }
