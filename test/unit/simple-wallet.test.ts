@@ -17,6 +17,7 @@ import {
   TWO_ETH,
   createAccount,
   createAccountOwner,
+  isDeployed,
 } from "./testutils.js";
 import {
   fillUserOpDefaults,
@@ -27,7 +28,6 @@ import {
   getUserOpHash,
 } from "../utils/UserOp.js";
 import { UserOperation } from "../utils/UserOperation.js";
-import { simulateContract } from "viem/actions";
 
 describe("SimpleAccount", function () {
   let shared: Awaited<ReturnType<typeof setupFixtures>>;
@@ -241,6 +241,49 @@ describe("SimpleAccount", function () {
         { account: entryPointEoa }, // ← 模拟 msg.sender = entryPointEoa
       );
       assert.equal(result, 1n);
+    });
+  });
+
+  describe("#SimpleAccountFactory", () => {
+    it("should reject calls coming from any address that is not SenderCreator", async () => {
+      const { account: owner } = createAccountOwner();
+      const deployer = shared.simpleAccountFactory;
+      const senderCreator = await shared.mockEntryPoint.read.senderCreator();
+
+      await shared.viem.assertions.revertWithCustomErrorWithArgs(
+        deployer.write.createAccount([owner.address, 1234n]),
+        deployer,
+        "NotSenderCreator",
+        [
+          getAddress(shared.firstAccount.account.address),
+          getAddress(deployer.address),
+          getAddress(senderCreator),
+        ],
+      );
+
+      const { networkHelpers } = await connectionPromise;
+      await networkHelpers.setBalance(senderCreator, parseEther("1"));
+      await networkHelpers.impersonateAccount(senderCreator);
+
+      const senderCreatorWalletClient =
+        await shared.viem.getWalletClient(senderCreator);
+
+      // 静态调用（不发交易）来预算地址，验证 createAccount 的调用权限逻辑是否正确
+      const { result: accountAddress } = await deployer.simulate.createAccount(
+        [owner.address, 1234n],
+        {
+          account: senderCreator,
+        },
+      );
+      // 地址还未部署，所以 isDeployed 应该返回 false
+      assert.equal(await isDeployed(accountAddress), false);
+
+      // 真正发交易来部署地址，验证 createAccount 的调用权限逻辑是否正确
+      await deployer.write.createAccount([owner.address, 1234n], {
+        account: senderCreatorWalletClient.account,
+      });
+      // 地址已经部署，所以 isDeployed 应该返回 true
+      assert.equal(await isDeployed(accountAddress), true);
     });
   });
 });

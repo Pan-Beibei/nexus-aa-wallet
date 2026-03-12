@@ -127,3 +127,10 @@ export async function createAccount(
     proxy,
   };
 }
+
+export async function isDeployed(addr: Address): Promise<boolean> {
+  const { viem } = await connectionPromise;
+  const publicClient = await viem.getPublicClient();
+  const code = await publicClient.getCode({ address: addr });
+  return code !== undefined && code !== "0x";
+}
